@@ -480,7 +480,17 @@ const AT_MINSIGSTKSZ = 51;
 /// without the aux entry return 0, leaving the old `SIGSTKSZ`.
 fn altstackSize() usize {
     if (builtin.os.tag != .linux) return posix.SIGSTKSZ;
-    return std.os.linux.getauxval(AT_MINSIGSTKSZ) + posix.SIGSTKSZ;
+    return kernelMinSigStackSize() + posix.SIGSTKSZ;
+}
+
+/// `getauxval(AT_MINSIGSTKSZ)`, or 0. With libc linked (zio always links it on
+/// Linux) this must be libc's `getauxval`: `std.os.linux.getauxval` reads the
+/// auxv pointer that only Zig's own `_start` saves, so under libc's startup it
+/// returns 0 for every key.
+fn kernelMinSigStackSize() usize {
+    if (builtin.os.tag != .linux) return 0;
+    if (builtin.link_libc) return std.c.getauxval(AT_MINSIGSTKSZ);
+    return std.os.linux.getauxval(AT_MINSIGSTKSZ);
 }
 
 /// Setup automatic stack growth via SIGSEGV handler for this thread.
@@ -839,7 +849,33 @@ test "Stack: alt stack fits the kernel's signal frame" {
     var current: posix.stack_t = undefined;
     try posix.sigaltstack(null, &current);
     try std.testing.expect(current.size >= posix.SIGSTKSZ);
-    try std.testing.expect(current.size >= std.os.linux.getauxval(AT_MINSIGSTKSZ) + posix.SIGSTKSZ);
+    // Checked against the kernel's auxv itself, not getauxval, so a getauxval
+    // that returns 0 (see kernelMinSigStackSize) fails here.
+    const min = auxvFromProc(AT_MINSIGSTKSZ);
+    try std.testing.expectEqual(min, kernelMinSigStackSize());
+    try std.testing.expect(current.size >= min + posix.SIGSTKSZ);
+}
+
+fn auxvFromProc(key: usize) usize {
+    const linux = std.os.linux;
+    const fd_rc = linux.open("/proc/self/auxv", .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var buf: [4096]u8 align(@alignOf(usize)) = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = linux.read(fd, buf[len..].ptr, buf.len - len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        len += n;
+    }
+    const words = std.mem.bytesAsSlice(usize, buf[0 .. len - len % (2 * @sizeOf(usize))]);
+    var i: usize = 0;
+    while (i + 1 < words.len) : (i += 2) {
+        if (words[i] == 0) break;
+        if (words[i] == key) return words[i + 1];
+    }
+    return 0;
 }
 
 test "Stack: recycle" {
