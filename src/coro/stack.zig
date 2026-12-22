@@ -458,6 +458,31 @@ fn stackExtendWindows(_: *StackInfo) error{StackOverflow}!void {
     // PAGE_GUARD handles this automatically on Windows
 }
 
+/// `AT_MINSIGSTKSZ` from `<linux/auxvec.h>`; spelled out because `std.elf`
+/// has moved its auxv constants between Zig versions.
+const AT_MINSIGSTKSZ = 51;
+
+/// Size of the per-thread alternate signal stack used by the growth handler.
+///
+/// `SIGSTKSZ` is a compile-time constant (8 KiB on x86_64 Linux) that predates
+/// large register files. On x86_64 CPUs with AMX the kernel's signal frame is
+/// about 11 KiB, so with an 8 KiB alt stack the kernel refuses AMX to the whole
+/// process (`arch_prctl(ARCH_REQ_XCOMP_PERM)` fails with `ENOSPC` while any
+/// thread has a smaller alt stack), and once AMX is permitted `sigaltstack`
+/// refuses the 8 KiB stack (`ENOMEM`, so `setupStackGrowth` fails with
+/// `error.SizeTooSmall`). arm64 SVE/SME frames have the same problem.
+///
+/// Linux reports its worst-case signal frame in `AT_MINSIGSTKSZ` (x86 since
+/// 5.14, arm64 since 4.18). On x86 it is computed at boot from every user
+/// xstate feature the CPU supports, AMX included whether or not the process
+/// has asked for it, so it is the right bound on either side of the AMX
+/// request. We add `SIGSTKSZ` on top for the handler's own frames. Kernels
+/// without the aux entry return 0, leaving the old `SIGSTKSZ`.
+fn altstackSize() usize {
+    if (builtin.os.tag != .linux) return posix.SIGSTKSZ;
+    return std.os.linux.getauxval(AT_MINSIGSTKSZ) + posix.SIGSTKSZ;
+}
+
 /// Setup automatic stack growth via SIGSEGV handler for this thread.
 /// This function is idempotent - safe to call multiple times per thread.
 ///
@@ -477,7 +502,7 @@ pub fn setupStackGrowth() !void {
     // faults on the guard page and crashes.
     if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return;
 
-    const altstack_size = posix.SIGSTKSZ;
+    const altstack_size = altstackSize();
 
     // Setup alternate stack for this thread if not already done
     if (!altstack_installed) {
@@ -803,6 +828,18 @@ test "Stack: automatic growth" {
     // Verify stack grew beyond initial commit
     const final_committed = coro.context.stack_info.base - coro.context.stack_info.limit;
     try std.testing.expect(final_committed >= initial_committed);
+}
+
+test "Stack: alt stack fits the kernel's signal frame" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    try setupStackGrowth();
+    defer cleanupStackGrowth();
+
+    var current: posix.stack_t = undefined;
+    try posix.sigaltstack(null, &current);
+    try std.testing.expect(current.size >= posix.SIGSTKSZ);
+    try std.testing.expect(current.size >= std.os.linux.getauxval(AT_MINSIGSTKSZ) + posix.SIGSTKSZ);
 }
 
 test "Stack: recycle" {
